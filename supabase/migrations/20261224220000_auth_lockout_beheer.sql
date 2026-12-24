@@ -858,4 +858,12 @@ grant execute on function public.auth_guard_service_administratie_klopt(text, te
 grant execute on function public.auth_guard_service_email_verzonden(bigint) to service_role;
 grant execute on function public.auth_guard_ontgrendel(text, text) to service_role;
 
-grant usage on schema auth_guard to postgres, service_role;
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'postgres') then
+    grant usage on schema auth_guard to postgres;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant usage on schema auth_guard to service_role;
+  end if;
+end $$;

@@ -29,8 +29,8 @@ jobs:
       AUTH_TEST_DB: buitengast_auth_test
       AUTH_EMAIL_MODE: "off"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
       - name: Run lockout tests without sending mail
