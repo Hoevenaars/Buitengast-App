@@ -1,0 +1,5 @@
+# Local/project config for the check-in auth gate.
+# Deploying functions is a separate stap after this PR; this file does not deploy.
+
+[functions.auth-gate]
+verify_jwt = false
