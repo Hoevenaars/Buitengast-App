@@ -456,6 +456,60 @@ function getVertrek(b){ return effVal(b,'vertrek'); }
 function initSupabase(){
   supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 }
+
+/* ======================= AUTH GATE (lockout + Beheer-sessie) ======================= */
+const AUTH_GATE_URL = SUPABASE_URL + '/functions/v1/auth-gate';
+const BEHEER_TOKEN_KEY = 'buitengast-beheer-sessie';
+function beheerToken(){
+  try{ return sessionStorage.getItem(BEHEER_TOKEN_KEY) || ''; }catch(e){ return ''; }
+}
+function setBeheerToken(token){
+  try{
+    if(token) sessionStorage.setItem(BEHEER_TOKEN_KEY, token);
+    else sessionStorage.removeItem(BEHEER_TOKEN_KEY);
+  }catch(e){}
+}
+function lockoutTekst(eindigtOp){
+  if(!eindigtOp) return 'Te veel mislukte pogingen. Probeer het over een uur opnieuw.';
+  return 'Te veel mislukte pogingen. Dit netwerk is geblokkeerd tot ' + new Date(eindigtOp).toLocaleString('nl-NL') + '.';
+}
+function rpcOntbreekt(error){
+  const msg = String((error && (error.message || error.code)) || '').toLowerCase();
+  return msg.includes('could not find') || msg.includes('pgrst202') || msg.includes('does not exist') || msg.includes('schema cache');
+}
+async function authGate(action, payload){
+  try{
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    const headers = { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' };
+    headers.Authorization = 'Bearer ' + ((session && session.access_token) || SUPABASE_ANON_KEY);
+    const res = await fetch(AUTH_GATE_URL, { method:'POST', headers, body: JSON.stringify(Object.assign({ action }, payload||{})) });
+    if(res.status === 404) return { missing:true };
+    const body = await res.json().catch(()=>({}));
+    if(body && body.error === 'serverfout' && res.status >= 500) return { missing:true };
+    return { missing:false, status: res.status, body };
+  }catch(e){
+    return { missing:true };
+  }
+}
+async function trekBeheerSessieIn(){
+  const token = beheerToken();
+  setBeheerToken('');
+  if(!token) return;
+  const gate = await authGate('beheer-uitloggen', { token });
+  if(gate.missing){
+    try{ await supabaseClient.rpc('beheer_sessie_intrekken', { p_token: token }); }catch(e){}
+  }
+}
+async function beheerSessieNogGeldig(){
+  const token = beheerToken();
+  if(!token) return false;
+  if(token === 'legacy-fallback') return true;
+  const gate = await authGate('beheer-sessie', { token });
+  if(!gate.missing) return !!(gate.body && gate.body.ok);
+  const { data, error } = await supabaseClient.rpc('beheer_sessie_geldig', { p_token: token });
+  if(error) return false;
+  return data === true;
+}
 async function kvGet(key){
   try{
     const { data, error } = await supabaseClient.from('buitengast_kv').select('value').eq('key', key).maybeSingle();
@@ -567,6 +621,10 @@ function render(){
     else if(tab==='log') body = renderLog();
     else if(tab==='dashboard') body = renderDashboard();
     else if(tab==='beheer') body = renderBeheer();
+    if(tab==='beheer' && currentUser && currentUser.rol==='Admin' && !beheerToken()){
+      tab = 'zoeken';
+      body = activeBookingId ? renderDetail(activeBookingId) : renderSearch();
+    }
     root.innerHTML = renderTop() + body + renderBottomNav();
     attachTopHandlers();
     if(tab==='zoeken'){ if(activeBookingId) attachDetailHandlers(); else attachSearchHandlers(); }
@@ -579,6 +637,53 @@ function render(){
   if(toastMsg){
     const t=document.createElement('div'); t.className='toast'; t.textContent=toastMsg; document.body.appendChild(t);
   }
+}
+
+async function controleerBeheerWachtwoord(pw){
+  const gate = await authGate('beheer-login', { password: pw });
+  if(!gate.missing){
+    if(gate.body && gate.body.locked){ showToast(lockoutTekst(gate.body.eindigt_op)); return false; }
+    if(!gate.body || !gate.body.ok || !gate.body.token){ showToast('Onjuist beheerwachtwoord'); return false; }
+    setBeheerToken(gate.body.token);
+    return true;
+  }
+  const nieuw = await supabaseClient.rpc('auth_beheer_inloggen', { pw });
+  if(!nieuw.error && nieuw.data){
+    if(nieuw.data.locked){ showToast(lockoutTekst(nieuw.data.eindigt_op)); return false; }
+    if(nieuw.data.ok && nieuw.data.token){ setBeheerToken(nieuw.data.token); return true; }
+    showToast('Onjuist beheerwachtwoord');
+    return false;
+  }
+  if(nieuw.error && !rpcOntbreekt(nieuw.error) && String(nieuw.error.message||'').includes('geblokkeerd')){
+    showToast(nieuw.error.message);
+    return false;
+  }
+  const { data, error } = await supabaseClient.rpc('beheer_wachtwoord_klopt', { pw });
+  if(error && String(error.message||'').includes('geblokkeerd')){ showToast(error.message); return false; }
+  if(error || data !== true){ showToast('Onjuist beheerwachtwoord'); return false; }
+  setBeheerToken('legacy-fallback');
+  return true;
+}
+async function controleerAdministratieCode(code){
+  const gate = await authGate('administratie-login', { code });
+  if(!gate.missing){
+    if(gate.body && gate.body.fallback){
+      if(code !== CODE_ADMINISTRATIE){ showToast('Onjuiste code'); return false; }
+      return true;
+    }
+    if(gate.body && gate.body.locked){ showToast(lockoutTekst(gate.body.eindigt_op)); return false; }
+    if(!gate.body || !gate.body.ok){ showToast('Onjuiste code'); return false; }
+    return true;
+  }
+  const rpc = await supabaseClient.rpc('administratie_code_klopt', { p_code: code });
+  if(!rpc.error){
+    if(rpc.data === true) return true;
+    showToast('Onjuiste code');
+    return false;
+  }
+  if(String(rpc.error.message||'').includes('geblokkeerd')){ showToast(rpc.error.message); return false; }
+  if(code !== CODE_ADMINISTRATIE){ showToast('Onjuiste code'); return false; }
+  return true;
 }
 
 /* ======================= LOGIN ======================= */
@@ -605,11 +710,40 @@ function attachWachtwoordHandlers(){
   submitBtn.addEventListener('click', async ()=>{
     if(!wachtwoordDraft.trim()){ showToast('Vul het wachtwoord in'); return; }
     submitBtn.disabled = true; submitBtn.textContent = 'Bezig…';
-    const { error } = await supabaseClient.auth.signInWithPassword({ email: ACCESS_EMAIL, password: wachtwoordDraft });
-    if(error){
-      submitBtn.disabled = false; submitBtn.textContent = 'Ontgrendelen';
-      showToast('Fout: ' + error.message);
-      return;
+    const gate = await authGate('toegang-login', { password: wachtwoordDraft });
+    if(!gate.missing){
+      if(gate.body && gate.body.locked){
+        submitBtn.disabled = false; submitBtn.textContent = 'Ontgrendelen';
+        showToast(lockoutTekst(gate.body.eindigt_op));
+        return;
+      }
+      if(!gate.body || !gate.body.ok || !gate.body.session){
+        submitBtn.disabled = false; submitBtn.textContent = 'Ontgrendelen';
+        showToast('Onjuist wachtwoord');
+        return;
+      }
+      const { error: sessieFout } = await supabaseClient.auth.setSession(gate.body.session);
+      if(sessieFout){
+        submitBtn.disabled = false; submitBtn.textContent = 'Ontgrendelen';
+        showToast('Fout: ' + sessieFout.message);
+        return;
+      }
+    } else {
+      const status = await supabaseClient.rpc('auth_poort_status', { p_poort: 'toegang' });
+      if(!status.error && status.data && status.data.locked){
+        submitBtn.disabled = false; submitBtn.textContent = 'Ontgrendelen';
+        showToast(lockoutTekst(status.data.eindigt_op));
+        return;
+      }
+      const { error } = await supabaseClient.auth.signInWithPassword({ email: ACCESS_EMAIL, password: wachtwoordDraft });
+      if(error){
+        submitBtn.disabled = false; submitBtn.textContent = 'Ontgrendelen';
+        const poging = await supabaseClient.rpc('auth_toegang_mislukt');
+        if(!poging.error && poging.data && poging.data.locked) showToast(lockoutTekst(poging.data.eindigt_op));
+        else showToast('Fout: ' + error.message);
+        return;
+      }
+      await supabaseClient.rpc('auth_toegang_gelukt');
     }
     wachtwoordDraft = '';
     await loadTeamNames();
@@ -729,10 +863,13 @@ function attachLoginHandlers(){
     if(!loginDraft.naam.trim()){ showToast('Kies je naam'); return; }
     if(!loginDraft.rol){ showToast('Kies een rol'); return; }
     if(loginDraft.rol==='Admin'){
-      const { data, error } = await supabaseClient.rpc('beheer_wachtwoord_klopt', { pw: loginDraft.code.trim() });
-      if(error || data !== true){ showToast('Onjuist beheerwachtwoord'); return; }
+      const ok = await controleerBeheerWachtwoord(loginDraft.code.trim());
+      if(!ok) return;
     }
-    if(loginDraft.rol==='Administratie' && loginDraft.code.trim() !== CODE_ADMINISTRATIE){ showToast('Onjuiste code'); return; }
+    if(loginDraft.rol==='Administratie'){
+      const ok = await controleerAdministratieCode(loginDraft.code.trim());
+      if(!ok) return;
+    }
     currentUser = { naam: loginDraft.naam.trim(), rol: loginDraft.rol };
     screen='main'; tab = (loginDraft.rol==='Diner') ? 'diner' : 'zoeken'; activeBookingId=null;
     await loadState();
@@ -768,7 +905,7 @@ function attachTopHandlers(){
     render();
   });
   const el = document.getElementById('switch-user');
-  if(el) el.addEventListener('click', ()=>{ heartbeatSession(); currentSessionId=null; screen='login'; loginDraft={naam:currentUser.naam, rol:null, code:''}; currentUser=null; render(); });
+  if(el) el.addEventListener('click', async ()=>{ heartbeatSession(); currentSessionId=null; await trekBeheerSessieIn(); screen='login'; loginDraft={naam:currentUser.naam, rol:null, code:''}; currentUser=null; render(); });
   const bell = document.getElementById('bell-btn');
   if(bell) bell.addEventListener('click', openNotifPanel);
   const exp = document.getElementById('export-btn');
@@ -2258,6 +2395,7 @@ function attachBeheerHandlers(){
     if(beheerNieuw.length < 6){ showToast('Gebruik minimaal 6 tekens'); return; }
     if(beheerNieuw !== beheerNieuw2){ showToast('De wachtwoorden komen niet overeen'); return; }
     wachtwoordBtn.disabled = true; wachtwoordBtn.textContent = 'Bezig…';
+    if(!(await beheerSessieNogGeldig())){ wachtwoordBtn.disabled = false; wachtwoordBtn.textContent = 'Wachtwoord wijzigen'; showToast('Beheer-sessie verlopen. Log opnieuw in als Admin.'); return; }
     const { error } = await supabaseClient.rpc('beheer_wachtwoord_zetten', { pw: beheerNieuw, huidig: beheerHuidig });
     wachtwoordBtn.disabled = false; wachtwoordBtn.textContent = 'Wachtwoord wijzigen';
     if(error){ showToast('Fout: ' + error.message); return; }
